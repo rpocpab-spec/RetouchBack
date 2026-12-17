@@ -1,0 +1,28 @@
+name: build
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Theos
+        run: |
+          brew install ldid make
+          git clone --depth 1 --recursive --shallow-submodules https://github.com/theos/theos.git "$RUNNER_TEMP/theos"
+      - name: Build
+        run: |
+          export THEOS="$RUNNER_TEMP/theos"
+          export PATH="$(brew --prefix make)/libexec/gnubin:$PATH"
+          make package FINALPACKAGE=1
+          mkdir -p out
+          cp packages/*.deb out/
+          cp "$(find .theos/obj -maxdepth 1 -name RetouchBack.dylib)" out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RetouchBack
+          path: out/
