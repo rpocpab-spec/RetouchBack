@@ -1,0 +1,9 @@
+Package: com.rpocpab.retouchback
+Name: RetouchBack
+Version: 0.1.0
+Architecture: iphoneos-arm64
+Description: Диагностика панели Retouch в TikTok 43.8.0
+Maintainer: rpocpab-spec
+Author: rpocpab-spec
+Section: Tweaks
+Depends: mobilesubstrate
