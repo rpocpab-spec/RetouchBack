@@ -1,44 +1,17 @@
-// RetouchBack 0.4 — кнопка FACE: свои ползунки формы лица поверх пакета эффекта,
-// который уже скачан на устройство. Применяет через ACCBeautyWrapper самого TikTok.
+// RetouchBack 0.5 — ползунки формы лица внутри экрана Retouch, без кнопок на экране.
+// Полоса появляется над родной панелью и исчезает вместе с ней.
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 
 static __weak id gWrapper;
-static Class gNodeClass;          // класс элементов, которые TikTok сам передаёт в append
-static NSMutableString *gFaceLog;
-static NSMutableSet *gFaceSeen;
-
-static void RBLog(NSString *line) {
-    @synchronized (gFaceSeen) {
-        if (gFaceLog.length > 120000 || [gFaceSeen containsObject:line]) return;
-        [gFaceSeen addObject:line];
-        [gFaceLog appendFormat:@"%@\n", line];
-    }
-}
-
-static NSString *RBDescribe(id value) {
-    id item = [value isKindOfClass:NSArray.class] ? [value firstObject] : value;
-    NSMutableString *text = [NSMutableString stringWithFormat:@"%@ first=%@ %@",
-        NSStringFromClass([value class]), NSStringFromClass([item class]), item];
-    for (NSString *name in @[@"node", @"tag", @"path", @"key"]) {
-        if ([item respondsToSelector:NSSelectorFromString(name)])
-            [text appendFormat:@" %@=%@", name, [item valueForKey:name]];
-    }
-    return text.length > 700 ? [text substringToIndex:700] : text;
-}
+static NSString * const kNodeClass = @"RB_nodeClass";
 
 #pragma mark - Перехват
 
-static Method RBOwnMethod(Class cls, NSString *name) {
-    Method method = class_getInstanceMethod(cls, NSSelectorFromString(name));
-    if (method) RBLog([NSString stringWithFormat:@"[method] %@ %s", name, method_getTypeEncoding(method)]);
-    else RBLog([NSString stringWithFormat:@"[method] %@ нет", name]);
-    return method;
-}
-
-// Метод с одним объектным аргументом и без результата.
+// Метод с одним объектным аргументом и без результата: запоминаем обёртку камеры
+// и то, в каком виде TikTok передаёт ей эффекты.
 static void RBWatchObject(Class cls, NSString *name) {
-    Method method = RBOwnMethod(cls, name);
+    Method method = class_getInstanceMethod(cls, NSSelectorFromString(name));
     if (!method || method_getNumberOfArguments(method) != 3) return;
     char arg[16] = {0}, ret[16] = {0};
     method_getArgumentType(method, 2, arg, sizeof(arg));
@@ -48,46 +21,22 @@ static void RBWatchObject(Class cls, NSString *name) {
     IMP original = method_getImplementation(method);
     method_setImplementation(method, imp_implementationWithBlock(^(id self, id value) {
         gWrapper = self;
-        if ([name hasSuffix:@"ComposerNodesWithTags:"] && [value isKindOfClass:NSArray.class] && [value count]) {
-            if ([name hasPrefix:@"append"]) gNodeClass = [[value firstObject] class];
-            RBLog([NSString stringWithFormat:@"%@ %@", name, RBDescribe(value)]);
+        if ([name hasPrefix:@"append"] && [value isKindOfClass:NSArray.class] && [value count]) {
+            id first = [value firstObject];
+            NSString *cls = [first isKindOfClass:NSString.class] ? @"NSString" : NSStringFromClass([first class]);
+            [NSUserDefaults.standardUserDefaults setObject:cls forKey:kNodeClass];
         }
         ((void (*)(id, SEL, id))original)(self, sel, value);
     }));
 }
 
-static void RBWatchUpdate(Class cls) {
-    Method method = RBOwnMethod(cls, @"updateComposerNode:key:value:");
-    if (!method || method_getNumberOfArguments(method) != 5) return;
-    char a[16] = {0}, b[16] = {0}, c[16] = {0};
-    method_getArgumentType(method, 2, a, sizeof(a));
-    method_getArgumentType(method, 3, b, sizeof(b));
-    method_getArgumentType(method, 4, c, sizeof(c));
-    if (a[0] != '@' || b[0] != '@') return;
-    SEL sel = method_getName(method);
-    IMP original = method_getImplementation(method);
-    if (c[0] == 'd') {
-        method_setImplementation(method, imp_implementationWithBlock(^(id self, id node, id key, double v) {
-            gWrapper = self;
-            RBLog([NSString stringWithFormat:@"update node=%@ key=%@ value=%.2f", node, key, v]);
-            ((void (*)(id, SEL, id, id, double))original)(self, sel, node, key, v);
-        }));
-    } else if (c[0] == 'f') {
-        method_setImplementation(method, imp_implementationWithBlock(^(id self, id node, id key, float v) {
-            gWrapper = self;
-            RBLog([NSString stringWithFormat:@"update node=%@ key=%@ value=%.2f", node, key, v]);
-            ((void (*)(id, SEL, id, id, float))original)(self, sel, node, key, v);
-        }));
-    }
-}
-
-#pragma mark - Пакеты
+#pragma mark - Пакет
 
 static NSString *RBText(NSString *path) {
     return [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
 }
 
-// Папки с config.json, в котором описаны ключи изменения формы.
+// Пакеты с ключами изменения формы; сначала те, что с полным набором.
 static NSArray<NSString *> *RBPackages(void) {
     NSString *root = [NSHomeDirectory() stringByAppendingPathComponent:
         @"Documents/com.bytedance.ies-effects-test/effects"];
@@ -95,8 +44,11 @@ static NSArray<NSString *> *RBPackages(void) {
     for (NSString *path in [NSFileManager.defaultManager enumeratorAtPath:root]) {
         if (![path.lastPathComponent isEqualToString:@"config.json"]) continue;
         NSString *full = [root stringByAppendingPathComponent:path];
-        if ([RBText(full) containsString:@"composerKey"])
-            [result addObject:full.stringByDeletingLastPathComponent];
+        NSString *text = RBText(full);
+        if (![text containsString:@"composerKey"]) continue;
+        NSString *folder = full.stringByDeletingLastPathComponent;
+        if ([text containsString:@"DISTORTION_V3_NEW_QINGYAN"]) [result insertObject:folder atIndex:0];
+        else [result addObject:folder];
     }
     return result;
 }
@@ -112,7 +64,6 @@ static NSArray<NSString *> *RBMatches(NSString *text, NSString *pattern) {
     return result;
 }
 
-// Сначала общие ключи групп, затем отдельные теги.
 static NSArray<NSString *> *RBKeys(NSString *package) {
     NSString *config = RBText([package stringByAppendingPathComponent:@"config.json"]);
     NSMutableArray *keys = [NSMutableArray array];
@@ -122,6 +73,17 @@ static NSArray<NSString *> *RBKeys(NSString *package) {
     for (NSString *key in RBMatches(config, @"\"(DISTORTION_[A-Z0-9_]+)\""))
         if (![keys containsObject:key]) [keys addObject:key];
     return keys;
+}
+
+static NSString *RBTitle(NSString *key) {
+    NSDictionary *names = @{
+        @"Face_ALL": @"Лицо", @"Nose_ALL": @"Нос", @"LipEnhance_ALL": @"Губы", @"JumpEyebrow_ALL": @"Брови",
+        @"FAR_EYE": @"Расст. глаз", @"MOVE_NOSE": @"Высота носа", @"MOVE_MOUTH": @"Высота рта",
+        @"ZOOM_MOUTH": @"Размер рта", @"ZOOM_FACE": @"Размер лица", @"CUT_FACE": @"Овал",
+        @"SMALL_FACE": @"Узкое лицо", @"POINTY_CHIN": @"Подбородок", @"ZOOM_NOSE": @"Размер носа",
+        @"LIP_ENHANCE": @"Объём губ", @"JUMP_EYEBROW": @"Подъём бровей"};
+    NSString *shortKey = [key stringByReplacingOccurrencesOfString:@"DISTORTION_V3_NEW_QINGYAN_" withString:@""];
+    return names[shortKey] ?: shortKey;
 }
 
 #pragma mark - Применение
@@ -152,8 +114,10 @@ static BOOL RBInvoke(id target, NSString *name, NSArray *objects, double number,
 }
 
 static id RBNode(NSString *package) {
-    Class cls = gNodeClass ?: NSClassFromString(@"VEComposerInfo");
-    if (!cls || [cls isSubclassOfClass:NSString.class]) return package;
+    NSString *name = [NSUserDefaults.standardUserDefaults stringForKey:kNodeClass];
+    if ([name isEqualToString:@"NSString"]) return package;
+    Class cls = (name ? NSClassFromString(name) : nil) ?: NSClassFromString(@"VEComposerInfo");
+    if (!cls) return package;
     id node = [[cls alloc] init];
     if (![node respondsToSelector:NSSelectorFromString(@"setNode:")]) return package;
     [node setValue:package forKey:@"node"];
@@ -161,209 +125,234 @@ static id RBNode(NSString *package) {
     return node;
 }
 
-#pragma mark - Панель
+static NSString *RBValueKey(NSString *key) {
+    return [@"RBv_" stringByAppendingString:key];
+}
 
-@interface RBFacePanel : UIView
-@property (nonatomic) NSArray<NSString *> *packages;
-@property (nonatomic) NSUInteger index;
-@property (nonatomic) UILabel *status;
-@property (nonatomic) UIScrollView *scroll;
-@property (nonatomic) NSMutableSet *appended;
+#pragma mark - Полоса ползунков
+
+@interface RBBar : UIView
+@property (nonatomic, copy) NSString *package;
+@property (nonatomic) NSArray<NSString *> *keys;
+@property (nonatomic, copy) NSString *selected;
+@property (nonatomic) UILabel *caption;
+@property (nonatomic) UISlider *slider;
+@property (nonatomic) UIScrollView *chips;
+@property (nonatomic) BOOL appended;
 @end
 
-static RBFacePanel *gPanel;
+static RBBar *gBar;
 
-@implementation RBFacePanel
-
-- (UIButton *)button:(NSString *)title x:(CGFloat)x action:(SEL)action {
-    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
-    button.frame = CGRectMake(x, 4, 80, 32);
-    [button setTitle:title forState:UIControlStateNormal];
-    [button setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
-    [self addSubview:button];
-    return button;
-}
+@implementation RBBar
 
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
-    self.backgroundColor = [UIColor colorWithWhite:0 alpha:0.6];
-    self.layer.cornerRadius = 12;
-    self.appended = [NSMutableSet set];
-    [self button:@"Пакет" x:4 action:@selector(nextPackage)];
-    [self button:@"Сброс" x:88 action:@selector(reset)];
-    [self button:@"Отчёт" x:172 action:@selector(report)];
-    [self button:@"Закрыть" x:frame.size.width - 84 action:@selector(close)];
-    self.status = [[UILabel alloc] initWithFrame:CGRectMake(8, 38, frame.size.width - 16, 34)];
-    self.status.textColor = UIColor.yellowColor;
-    self.status.font = [UIFont systemFontOfSize:12];
-    self.status.numberOfLines = 2;
-    [self addSubview:self.status];
-    self.scroll = [[UIScrollView alloc] initWithFrame:CGRectMake(0, 74, frame.size.width, frame.size.height - 78)];
-    [self addSubview:self.scroll];
+    self.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
+    self.layer.cornerRadius = 14;
+    self.clipsToBounds = YES;
+    CGFloat width = frame.size.width;
+    self.caption = [[UILabel alloc] initWithFrame:CGRectMake(12, 4, width - 90, 22)];
+    self.caption.textColor = UIColor.whiteColor;
+    self.caption.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+    [self addSubview:self.caption];
+    UIButton *reset = [UIButton buttonWithType:UIButtonTypeSystem];
+    reset.frame = CGRectMake(width - 76, 4, 68, 22);
+    [reset setTitle:@"Сброс" forState:UIControlStateNormal];
+    [reset setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    [reset addTarget:self action:@selector(reset) forControlEvents:UIControlEventTouchUpInside];
+    [self addSubview:reset];
+    self.slider = [[UISlider alloc] initWithFrame:CGRectMake(16, 28, width - 32, 30)];
+    self.slider.minimumValue = -1;
+    self.slider.maximumValue = 1;
+    [self.slider addTarget:self action:@selector(changed) forControlEvents:UIControlEventValueChanged];
+    [self addSubview:self.slider];
+    self.chips = [[UIScrollView alloc] initWithFrame:CGRectMake(0, 62, width, 34)];
+    self.chips.showsHorizontalScrollIndicator = NO;
+    [self addSubview:self.chips];
     return self;
 }
 
-- (void)load {
-    for (UIView *view in self.scroll.subviews) [view removeFromSuperview];
-    if (!self.packages.count) {
-        self.status.text = @"Пакеты с формой лица не найдены";
-        return;
+- (void)buildChips {
+    for (UIView *view in self.chips.subviews) [view removeFromSuperview];
+    CGFloat x = 8;
+    for (NSUInteger i = 0; i < self.keys.count; i++) {
+        NSString *title = RBTitle(self.keys[i]);
+        UIButton *chip = [UIButton buttonWithType:UIButtonTypeCustom];
+        chip.titleLabel.font = [UIFont systemFontOfSize:13];
+        [chip setTitle:title forState:UIControlStateNormal];
+        CGFloat width = [title sizeWithAttributes:@{NSFontAttributeName: chip.titleLabel.font}].width + 22;
+        chip.frame = CGRectMake(x, 2, width, 28);
+        chip.layer.cornerRadius = 14;
+        chip.tag = i;
+        [chip addTarget:self action:@selector(pick:) forControlEvents:UIControlEventTouchUpInside];
+        [self.chips addSubview:chip];
+        x += width + 6;
     }
-    NSString *package = self.packages[self.index];
-    NSArray *keys = RBKeys(package);
-    CGFloat y = 0, width = self.bounds.size.width;
-    for (NSString *key in keys) {
-        UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(10, y, width - 20, 16)];
-        label.textColor = UIColor.whiteColor;
-        label.font = [UIFont systemFontOfSize:11];
-        label.text = [key stringByReplacingOccurrencesOfString:@"DISTORTION_V3_NEW_QINGYAN_" withString:@""];
-        [self.scroll addSubview:label];
-        UISlider *slider = [[UISlider alloc] initWithFrame:CGRectMake(10, y + 16, width - 20, 28)];
-        slider.minimumValue = -1;
-        slider.maximumValue = 1;
-        slider.accessibilityIdentifier = key;
-        [slider addTarget:self action:@selector(changed:) forControlEvents:UIControlEventValueChanged];
-        [self.scroll addSubview:slider];
-        y += 46;
-    }
-    self.scroll.contentSize = CGSizeMake(width, y);
-    self.status.text = [NSString stringWithFormat:@"Пакет %lu/%lu %@ · камера: %@",
-        (unsigned long)self.index + 1, (unsigned long)self.packages.count,
-        package.lastPathComponent, gWrapper ? @"есть" : @"нет — откройте Retouch и нажмите любой эффект"];
+    self.chips.contentSize = CGSizeMake(x, 34);
 }
 
-- (void)changed:(UISlider *)slider {
-    id wrapper = gWrapper;
-    if (!wrapper || !self.packages.count) {
-        self.status.text = @"Камера не поймана: откройте Retouch и нажмите любой эффект";
+- (void)refresh {
+    for (UIView *view in self.chips.subviews) {
+        if (![view isKindOfClass:UIButton.class]) continue;
+        BOOL active = [self.keys[view.tag] isEqualToString:self.selected];
+        view.backgroundColor = active ? [UIColor colorWithRed:0.99 green:0.17 blue:0.33 alpha:1]
+                                      : [UIColor colorWithWhite:1 alpha:0.18];
+    }
+    float value = [NSUserDefaults.standardUserDefaults floatForKey:RBValueKey(self.selected ?: @"")];
+    self.slider.value = value;
+    self.caption.text = self.selected
+        ? [NSString stringWithFormat:@"%@: %d", RBTitle(self.selected), (int)(value * 100)]
+        : @"Пакет формы лица не найден";
+}
+
+- (void)pick:(UIButton *)chip {
+    self.selected = self.keys[chip.tag];
+    [self refresh];
+}
+
+// Камера готова и известно, в каком виде передавать ей эффект.
+- (BOOL)ready {
+    return gWrapper && ([NSUserDefaults.standardUserDefaults stringForKey:kNodeClass] ||
+                        NSClassFromString(@"VEComposerInfo"));
+}
+
+- (void)send:(NSString *)key value:(float)value {
+    RBInvoke(gWrapper, @"updateComposerNode:key:value:", @[self.package, key], value, YES);
+}
+
+// Подключает пакет и возвращает сохранённые значения.
+- (void)apply {
+    if (self.appended || !self.package || ![self ready]) return;
+    @try {
+        RBInvoke(gWrapper, @"removeComposerNodesWithTags:", @[@[RBNode(self.package)]], 0, NO);
+        self.appended = RBInvoke(gWrapper, @"appendComposerNodesWithTags:", @[@[RBNode(self.package)]], 0, NO);
+        if (!self.appended) return;
+        for (NSString *key in self.keys) {
+            float value = [NSUserDefaults.standardUserDefaults floatForKey:RBValueKey(key)];
+            if (value != 0) [self send:key value:value];
+        }
+    } @catch (NSException *exception) {
+        self.caption.text = exception.reason;
+    }
+}
+
+- (void)changed {
+    if (!self.selected) return;
+    float value = self.slider.value;
+    [NSUserDefaults.standardUserDefaults setFloat:value forKey:RBValueKey(self.selected)];
+    if (![self ready]) {
+        self.caption.text = @"Нажмите любой эффект в Retouch один раз";
         return;
     }
-    NSString *package = self.packages[self.index];
+    [self apply];
     @try {
-        if (![self.appended containsObject:package]) {
-            id node = RBNode(package);
-            BOOL ok = RBInvoke(wrapper, @"appendComposerNodesWithTags:", @[@[node]], 0, NO);
-            RBLog([NSString stringWithFormat:@"мой append %@ ok=%d", RBDescribe(@[node]), ok]);
-            if (ok) [self.appended addObject:package];
-        }
-        BOOL ok = RBInvoke(wrapper, @"updateComposerNode:key:value:",
-            @[package, slider.accessibilityIdentifier], slider.value, YES);
-        self.status.text = [NSString stringWithFormat:@"%@ = %.2f (%@)",
-            slider.accessibilityIdentifier, slider.value, ok ? @"отправлено" : @"метод не подошёл"];
+        [self send:self.selected value:value];
+        self.caption.text = [NSString stringWithFormat:@"%@: %d", RBTitle(self.selected), (int)(value * 100)];
     } @catch (NSException *exception) {
-        self.status.text = exception.reason;
-        RBLog([NSString stringWithFormat:@"исключение: %@", exception]);
+        self.caption.text = exception.reason;
     }
 }
 
 - (void)reset {
-    id wrapper = gWrapper;
-    for (NSString *package in self.appended) {
-        @try {
-            if (wrapper) RBInvoke(wrapper, @"removeComposerNodesWithTags:", @[@[RBNode(package)]], 0, NO);
-        } @catch (NSException *exception) {
-            RBLog([NSString stringWithFormat:@"исключение: %@", exception]);
+    for (NSString *key in self.keys) {
+        [NSUserDefaults.standardUserDefaults removeObjectForKey:RBValueKey(key)];
+        if (self.appended && gWrapper) {
+            @try {
+                [self send:key value:0];
+            } @catch (NSException *exception) {
+                self.caption.text = exception.reason;
+            }
         }
     }
-    [self.appended removeAllObjects];
-    [self load];
+    [self refresh];
 }
 
-- (void)nextPackage {
-    if (!self.packages.count) return;
-    [self reset];
-    self.index = (self.index + 1) % self.packages.count;
-    [self load];
-}
-
-- (void)close {
-    self.hidden = YES;
-}
-
-- (void)report {
-    NSMutableString *out = [NSMutableString stringWithString:@"RetouchBack 0.4 FACE\n"];
-    @synchronized (gFaceSeen) { [out appendString:gFaceLog]; }
-    for (NSString *package in self.packages) {
-        [out appendFormat:@"\n===== %@ =====\nключи: %@\n", package.lastPathComponent,
-            [RBKeys(package) componentsJoinedByString:@", "]];
-        for (NSString *file in [NSFileManager.defaultManager enumeratorAtPath:package]) {
-            if (![@[@"json", @"lua"] containsObject:file.pathExtension] || out.length > 700000) continue;
-            NSString *text = RBText([package stringByAppendingPathComponent:file]);
-            if (text.length > 40000) text = [text substringToIndex:40000];
-            [out appendFormat:@"\n--- %@\n%@\n", file, text];
-        }
-    }
-    NSURL *url = [NSURL fileURLWithPath:
-        [NSTemporaryDirectory() stringByAppendingPathComponent:@"retouch_face.txt"]];
-    [out writeToURL:url atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    UIViewController *top = self.window.rootViewController;
-    while (top.presentedViewController) top = top.presentedViewController;
-    UIActivityViewController *share =
-        [[UIActivityViewController alloc] initWithActivityItems:@[url] applicationActivities:nil];
-    share.popoverPresentationController.sourceView = self;
-    [top presentViewController:share animated:YES completion:nil];
-}
-@end
-
-@interface RBFaceButton : UIButton
-@end
-
-@implementation RBFaceButton
 - (void)open {
-    UIWindow *window = self.window;
-    if (!gPanel) {
-        CGFloat width = window.bounds.size.width - 16;
-        gPanel = [[RBFacePanel alloc] initWithFrame:CGRectMake(8, 150, width, 320)];
-        gPanel.hidden = YES;
-    }
-    gPanel.hidden = !gPanel.hidden;
-    if (gPanel.hidden) return;
-    if (gPanel.superview != window) [window addSubview:gPanel];
-    [window bringSubviewToFront:gPanel];
-    gPanel.packages = RBPackages();
-    if (gPanel.index >= gPanel.packages.count) gPanel.index = 0;
-    [gPanel load];
+    NSArray *packages = RBPackages();
+    self.package = packages.firstObject;
+    self.keys = self.package ? RBKeys(self.package) : @[];
+    if (![self.keys containsObject:self.selected]) self.selected = self.keys.firstObject;
+    self.appended = NO;
+    [self buildChips];
+    [self refresh];
+    [self apply];
 }
 @end
 
-static RBFaceButton *gFaceButton;
+#pragma mark - Поиск экрана Retouch
+
+// Верхний край видимой панели Retouch по каждому из её контроллеров.
+static void RBFind(UIView *view, NSMutableDictionary *found) {
+    if (view.hidden || view.alpha < 0.05 || view == gBar) return;
+    UIResponder *owner = view.nextResponder;
+    if ([owner isKindOfClass:UIViewController.class]) {
+        for (NSString *name in @[@"AWEComposerBeautyTopBarViewController",
+            @"AWEComposerBeautySubItemsViewController", @"AWEComposerBeautyPanelViewController",
+            @"AWEComposerBeautyViewController"]) {
+            Class cls = NSClassFromString(name);
+            if (!cls || ![owner isKindOfClass:cls]) continue;
+            CGRect frame = [view convertRect:view.bounds toView:nil];
+            CGFloat screen = UIScreen.mainScreen.bounds.size.height;
+            if (frame.size.height < 10 || CGRectGetMinY(frame) > screen - 40) continue;
+            found[name] = @(CGRectGetMinY(frame));
+        }
+    }
+    for (UIView *child in view.subviews) RBFind(child, found);
+}
+
+static void RBTick(void) {
+    NSMutableDictionary *found = [NSMutableDictionary dictionary];
+    UIWindow *window = nil;
+    for (UIWindow *w in UIApplication.sharedApplication.windows) {
+        NSMutableDictionary *here = [NSMutableDictionary dictionary];
+        RBFind(w, here);
+        if (here.count) {
+            found = here;
+            window = w;
+        }
+    }
+    if (!window) {
+        gBar.hidden = YES;
+        return;
+    }
+    CGSize size = window.bounds.size;
+    CGFloat top = size.height * 0.55;
+    for (NSString *name in @[@"AWEComposerBeautyTopBarViewController",
+        @"AWEComposerBeautySubItemsViewController", @"AWEComposerBeautyPanelViewController",
+        @"AWEComposerBeautyViewController"]) {
+        CGFloat y = [found[name] doubleValue];
+        // Контейнер на весь экран не годится как ориентир.
+        if (found[name] && y > size.height * 0.3) {
+            top = y;
+            break;
+        }
+    }
+    if (!gBar) {
+        gBar = [[RBBar alloc] initWithFrame:CGRectMake(8, 0, size.width - 16, 100)];
+        gBar.hidden = YES;
+    }
+    gBar.frame = CGRectMake(8, top - 106, size.width - 16, 100);
+    if (gBar.superview != window) [window addSubview:gBar];
+    [window bringSubviewToFront:gBar];
+    if (gBar.hidden) {
+        gBar.hidden = NO;
+        [gBar open];
+    } else {
+        [gBar apply];
+    }
+}
 
 __attribute__((constructor)) static void RBFaceInit(void) {
-    gFaceLog = [NSMutableString string];
-    gFaceSeen = [NSMutableSet set];
-
     [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidFinishLaunchingNotification
         object:nil queue:nil usingBlock:^(__unused NSNotification *note) {
         Class cls = NSClassFromString(@"ACCBeautyWrapper");
-        RBLog([NSString stringWithFormat:@"ACCBeautyWrapper %@, VEComposerInfo %@",
-            cls ? @"есть" : @"нет", NSClassFromString(@"VEComposerInfo") ? @"есть" : @"нет"]);
-        if (!cls) return;
-        for (NSString *name in @[@"setCameraProvider:", @"onCameraInit:", @"setCamera:",
-            @"appendComposerNodesWithTags:", @"removeComposerNodesWithTags:"])
-            RBWatchObject(cls, name);
-        RBOwnMethod(cls, @"replaceComposerNodesWithNewTag:old:");
-        RBWatchUpdate(cls);
-    }];
-
-    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification
-        object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *note) {
-        if (gFaceButton) return;
-        gFaceButton = [RBFaceButton buttonWithType:UIButtonTypeSystem];
-        gFaceButton.frame = CGRectMake(150, 110, 64, 34);
-        gFaceButton.backgroundColor = [UIColor colorWithWhite:0 alpha:0.7];
-        gFaceButton.layer.cornerRadius = 8;
-        [gFaceButton setTitle:@"FACE" forState:UIControlStateNormal];
-        [gFaceButton setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-        [gFaceButton addTarget:gFaceButton action:@selector(open) forControlEvents:UIControlEventTouchUpInside];
-        [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(__unused NSTimer *t) {
-            for (UIWindow *w in UIApplication.sharedApplication.windows) {
-                if (!w.isKeyWindow) continue;
-                if (gFaceButton.superview != w) [w addSubview:gFaceButton];
-                [w bringSubviewToFront:gFaceButton];
-                if (gPanel && !gPanel.hidden && gPanel.superview == w) [w bringSubviewToFront:gPanel];
-                break;
-            }
+        if (cls) {
+            for (NSString *name in @[@"setCameraProvider:", @"onCameraInit:", @"setCamera:",
+                @"appendComposerNodesWithTags:", @"removeComposerNodesWithTags:"])
+                RBWatchObject(cls, name);
+        }
+        [NSTimer scheduledTimerWithTimeInterval:0.4 repeats:YES block:^(__unused NSTimer *t) {
+            RBTick();
         }];
     }];
 }
