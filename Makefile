@@ -6,7 +6,7 @@ INSTALL_TARGET_PROCESSES = TikTok
 include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = RetouchBack
-RetouchBack_FILES = Tweak.m Disk.m
+RetouchBack_FILES = Tweak.m Disk.m Face.m
 RetouchBack_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-error
 RetouchBack_FRAMEWORKS = Foundation UIKit
 
