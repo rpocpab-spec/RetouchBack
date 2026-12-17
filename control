@@ -1,8 +1,8 @@
 Package: com.rpocpab.retouchback
 Name: RetouchBack
-Version: 0.3.0
+Version: 0.4.0
 Architecture: iphoneos-arm64
-Description: Диагностика панели Retouch в TikTok 43.8.0
+Description: Ползунки формы лица для Retouch в TikTok 43.8.0
 Maintainer: rpocpab-spec
 Author: rpocpab-spec
 Section: Tweaks
